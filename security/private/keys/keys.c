@@ -22,12 +22,24 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "mbedtls/version.h"
+
+// Mbed TLS 4 only provides the PSA Crypto API: the low-level crypto modules
+// (ctr_drbg, ecdh, entropy, gcm, sha256, ...) are no longer public.
+#if (MBEDTLS_VERSION_MAJOR >= 4)
+#define CPCD_USE_PSA_CRYPTO
+#endif
+
+#if defined(CPCD_USE_PSA_CRYPTO)
+#include <psa/crypto.h>
+#else
+#include "mbedtls/ctr_drbg.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/gcm.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/sha256.h"
-#include "mbedtls/version.h"
+#endif
 
 #include "cpcd/config.h"
 #include "cpcd/logging.h"
@@ -58,6 +70,12 @@
 #define SLI_CPC_SECURITY_NONCE_FRAME_COUNTER_RESET_VALUE 0
 #endif
 
+#if defined(CPCD_USE_PSA_CRYPTO)
+#define SESSION_KEY_ALGORITHM PSA_ALG_AEAD_WITH_SHORTENED_TAG(PSA_ALG_GCM, TAG_LENGTH_BYTES)
+
+static psa_key_id_t session_key_id = PSA_KEY_ID_NULL;
+static psa_key_id_t ecdh_key_id = PSA_KEY_ID_NULL;
+#else
 static mbedtls_gcm_context gcm_context;
 static mbedtls_entropy_context entropy_context;
 static mbedtls_ecp_group grp;
@@ -65,6 +83,7 @@ static mbedtls_mpi shared_secret;
 static mbedtls_mpi our_private_key;
 static mbedtls_ecp_point peer_public_key, our_public_key;
 static mbedtls_ctr_drbg_context rng_context;
+#endif
 
 static bool rng_context_initialized = false;
 static uint8_t binding_key[BINDING_KEY_LENGTH_BYTES] = { 0 };
@@ -112,6 +131,200 @@ static void *(*const volatile force_memset)(void *, int, size_t) = memset;
 static void security_keys_init_ecdh(void);
 static FILE* security_create_key_file(const char *filename);
 static FILE* security_open_or_create_plaintext_binding_key_file(const char *filename);
+
+static int security_sha256(const uint8_t *input, size_t input_len,
+                           uint8_t output[SHA256_LENGTH_BYTES])
+{
+#if defined(CPCD_USE_PSA_CRYPTO)
+  size_t hash_len;
+  psa_status_t status;
+
+  status = psa_hash_compute(PSA_ALG_SHA_256, input, input_len,
+                            output, SHA256_LENGTH_BYTES, &hash_len);
+
+  return (status == PSA_SUCCESS && hash_len == SHA256_LENGTH_BYTES) ? 0 : -1;
+#else
+  return mbedtls_sha256(input, input_len, output, 0); // is not sha224
+#endif
+}
+
+#if defined(CPCD_USE_PSA_CRYPTO)
+// PSA uses the RFC 7748 little-endian encoding for X25519 keys and shared
+// secrets, while the protocol with the secondary uses the big-endian encoding
+// of mbedtls_mpi_write_binary(). Convert between them.
+static void security_reverse_copy(uint8_t *dst, const uint8_t *src, size_t len)
+{
+  for (size_t i = 0; i < len; i++) {
+    dst[i] = src[len - 1 - i];
+  }
+}
+
+static sl_status_t security_psa_to_sl_status(psa_status_t status)
+{
+  switch (status) {
+    case PSA_SUCCESS:
+      return SL_STATUS_OK;
+    case PSA_ERROR_INVALID_ARGUMENT:
+      return SL_STATUS_INVALID_PARAMETER;
+    case PSA_ERROR_INVALID_SIGNATURE:
+      return SL_STATUS_SECURITY_DECRYPT_ERROR;
+    default:
+      return SL_STATUS_FAIL;
+  }
+}
+
+static void security_destroy_session_key(void)
+{
+  psa_status_t status = psa_destroy_key(session_key_id);
+  FATAL_ON(status != PSA_SUCCESS);
+  session_key_id = PSA_KEY_ID_NULL;
+}
+#endif
+
+/*
+ * AES-GCM encryption of the payload, with the header as additional
+ * authenticated data.
+ */
+static sl_status_t security_gcm_encrypt(const nonce_iv_t *iv,
+                                        const uint8_t *header, const size_t header_len,
+                                        const uint8_t *payload, const size_t payload_len,
+                                        uint8_t *output,
+                                        uint8_t *tag, const size_t tag_len)
+{
+#if defined(CPCD_USE_PSA_CRYPTO)
+  psa_aead_operation_t operation = PSA_AEAD_OPERATION_INIT;
+  uint8_t finish_output[PSA_AEAD_FINISH_OUTPUT_MAX_SIZE];
+  size_t output_len = 0;
+  size_t finish_output_len = 0;
+  size_t tag_output_len = 0;
+  psa_status_t status;
+
+  status = psa_aead_encrypt_setup(&operation, session_key_id, SESSION_KEY_ALGORITHM);
+  if (status == PSA_SUCCESS) {
+    status = psa_aead_set_nonce(&operation, (const uint8_t *)iv, sizeof(*iv));
+  }
+  if (status == PSA_SUCCESS) {
+    status = psa_aead_update_ad(&operation, header, header_len);
+  }
+  if (status == PSA_SUCCESS) {
+    status = psa_aead_update(&operation, payload, payload_len,
+                             output, payload_len, &output_len);
+  }
+  if (status == PSA_SUCCESS) {
+    status = psa_aead_finish(&operation,
+                             finish_output, sizeof(finish_output), &finish_output_len,
+                             tag, tag_len, &tag_output_len);
+  }
+  // GCM is a stream mode: all the ciphertext comes out of psa_aead_update()
+  if (status == PSA_SUCCESS
+      && (output_len != payload_len || finish_output_len != 0 || tag_output_len != tag_len)) {
+    status = PSA_ERROR_GENERIC_ERROR;
+  }
+
+  psa_aead_abort(&operation);
+
+  return security_psa_to_sl_status(status);
+#else
+  int status;
+
+  status = mbedtls_gcm_crypt_and_tag(&gcm_context,
+                                     MBEDTLS_GCM_ENCRYPT,
+                                     payload_len,
+                                     (const uint8_t*)iv,
+                                     sizeof(*iv),
+                                     // additional data is the header, it's
+                                     // authenticated but not encrypted
+                                     header,
+                                     header_len,
+                                     payload, // The input buffer is the payload
+                                     output,
+                                     tag_len,
+                                     tag);
+
+  // convert mbedtls error code to sl_status
+  if (status == 0) {
+    return SL_STATUS_OK;
+  } else if (status == MBEDTLS_ERR_GCM_BAD_INPUT) {
+    return SL_STATUS_INVALID_PARAMETER;
+  } else {
+    return SL_STATUS_FAIL;
+  }
+#endif
+}
+
+/*
+ * AES-GCM decryption of the payload and authentication of the payload and the
+ * header. On failure, the output buffer is cleared.
+ */
+static sl_status_t security_gcm_decrypt(const nonce_iv_t *iv,
+                                        const uint8_t *header, const size_t header_len,
+                                        const uint8_t *payload, const size_t payload_len,
+                                        uint8_t *output,
+                                        const uint8_t *tag, const size_t tag_len)
+{
+#if defined(CPCD_USE_PSA_CRYPTO)
+  psa_aead_operation_t operation = PSA_AEAD_OPERATION_INIT;
+  uint8_t verify_output[PSA_AEAD_VERIFY_OUTPUT_MAX_SIZE];
+  size_t output_len = 0;
+  size_t verify_output_len = 0;
+  psa_status_t status;
+
+  status = psa_aead_decrypt_setup(&operation, session_key_id, SESSION_KEY_ALGORITHM);
+  if (status == PSA_SUCCESS) {
+    status = psa_aead_set_nonce(&operation, (const uint8_t *)iv, sizeof(*iv));
+  }
+  if (status == PSA_SUCCESS) {
+    status = psa_aead_update_ad(&operation, header, header_len);
+  }
+  if (status == PSA_SUCCESS) {
+    status = psa_aead_update(&operation, payload, payload_len,
+                             output, payload_len, &output_len);
+  }
+  if (status == PSA_SUCCESS) {
+    status = psa_aead_verify(&operation,
+                             verify_output, sizeof(verify_output), &verify_output_len,
+                             tag, tag_len);
+  }
+  // GCM is a stream mode: all the plaintext comes out of psa_aead_update()
+  if (status == PSA_SUCCESS
+      && (output_len != payload_len || verify_output_len != 0)) {
+    status = PSA_ERROR_GENERIC_ERROR;
+  }
+
+  psa_aead_abort(&operation);
+
+  // Don't leave unauthenticated plaintext around
+  if (status != PSA_SUCCESS && output != NULL) {
+    mbedtls_platform_zeroize(output, payload_len);
+  }
+
+  return security_psa_to_sl_status(status);
+#else
+  int status;
+
+  status = mbedtls_gcm_auth_decrypt(&gcm_context,
+                                    payload_len,
+                                    (const uint8_t*)iv,
+                                    sizeof(*iv),
+                                    header,
+                                    header_len,
+                                    tag,
+                                    tag_len,
+                                    payload,
+                                    output);
+
+  // convert mbedtls error code to sl_status
+  if (status == 0) {
+    return SL_STATUS_OK;
+  } else if (status == MBEDTLS_ERR_GCM_BAD_INPUT) {
+    return SL_STATUS_INVALID_PARAMETER;
+  } else if (status == MBEDTLS_ERR_GCM_AUTH_FAILED) {
+    return SL_STATUS_SECURITY_DECRYPT_ERROR;
+  } else {
+    return SL_STATUS_FAIL;
+  }
+#endif
+}
 
 static void security_ctx_init(security_t *sec)
 {
@@ -265,19 +478,32 @@ void security_session_reset_clear_flag(void)
   security_session_reset_triggered = false;
 }
 
-mbedtls_ctr_drbg_context* security_keys_get_rng_context(void)
+void security_keys_generate_random(uint8_t *buf, size_t len)
 {
+  int ret;
+
   FATAL_ON(rng_context_initialized == false);
-  return &rng_context;
+
+#if defined(CPCD_USE_PSA_CRYPTO)
+  ret = (psa_generate_random(buf, len) == PSA_SUCCESS) ? 0 : -1;
+#else
+  ret = mbedtls_ctr_drbg_random(&rng_context, buf, len);
+#endif
+  FATAL_ON(ret != 0);
 }
 
 void security_keys_init(void)
 {
   int ret;
-  const char app_custom[] = "CPCD custom";
 
   // Perform MbedTLS runtime version check
   FATAL_ON(MBEDTLS_VERSION_CHECK);
+
+#if defined(CPCD_USE_PSA_CRYPTO)
+  ret = (psa_crypto_init() == PSA_SUCCESS) ? 0 : -1;
+  FATAL_ON(ret != 0);
+#else
+  const char app_custom[] = "CPCD custom";
 
   // Perform an initial self tests
 #if defined(MBEDTLS_SELF_TEST)
@@ -297,6 +523,7 @@ void security_keys_init(void)
                               (const unsigned char*) app_custom,
                               sizeof(app_custom));
   FATAL_ON(ret != 0);
+#endif
 
   ret = pthread_mutex_init(&security_ctx.lock, NULL);
   FATAL_ON(ret != 0);
@@ -312,16 +539,46 @@ void security_keys_init(void)
 
 void security_keys_reset(void)
 {
+#if defined(CPCD_USE_PSA_CRYPTO)
+  // Destroy the session key, a new one is imported for the next session
+  security_destroy_session_key();
+#else
   // Clear GCM context and underlying cipher sub-context
   // and reinit the context for next session
   mbedtls_gcm_free(&gcm_context);
   mbedtls_gcm_init(&gcm_context);
+#endif
 
   security_ctx_init(&security_ctx);
 }
 
 static void security_keys_init_ecdh(void)
 {
+#if defined(CPCD_USE_PSA_CRYPTO)
+  psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+  uint8_t public_key[PUBLIC_KEY_LENGTH_BYTES];
+  size_t public_key_len;
+  psa_status_t status;
+
+  psa_set_key_type(&attributes, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY));
+  psa_set_key_bits(&attributes, 255);
+  psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_DERIVE);
+  psa_set_key_algorithm(&attributes, PSA_ALG_ECDH);
+
+  TRACE_SECURITY("Generating keypair for ECDH exchange");
+  status = psa_generate_key(&attributes, &ecdh_key_id);
+  psa_reset_key_attributes(&attributes);
+  if (status != PSA_SUCCESS) {
+    FATAL("ECDH: Failed to generate public key. status=%d", (int)status);
+  }
+
+  status = psa_export_public_key(ecdh_key_id, public_key, sizeof(public_key), &public_key_len);
+  if (status != PSA_SUCCESS || public_key_len != sizeof(public_key)) {
+    FATAL("ECDH: Failed to extract public key. status=%d", (int)status);
+  }
+
+  security_reverse_copy(ecdh_exchange_buffer, public_key, sizeof(public_key));
+#else
   int ret;
 
   mbedtls_mpi_init(&our_private_key);
@@ -336,7 +593,7 @@ static void security_keys_init_ecdh(void)
   }
 
   TRACE_SECURITY("Generating keypair for ECDH exchange");
-  ret = mbedtls_ecdh_gen_public(&grp, &our_private_key, &our_public_key, mbedtls_ctr_drbg_random, security_keys_get_rng_context());
+  ret = mbedtls_ecdh_gen_public(&grp, &our_private_key, &our_public_key, mbedtls_ctr_drbg_random, &rng_context);
   if (ret != 0) {
     FATAL("ECDH: Failed to generate public key. ret=%d", ret);
   }
@@ -345,6 +602,7 @@ static void security_keys_init_ecdh(void)
   if (ret != 0) {
     FATAL("ECDH: Failed to extract public key. ret=%d", ret);
   }
+#endif
 }
 
 static FILE* security_create_key_file(const char *filename)
@@ -371,8 +629,6 @@ void security_keys_generate_shared_key(uint8_t *remote_public_key)
   uint8_t *sha256_output;
   char *output_string;
 
-  mbedtls_ecp_point_init(&peer_public_key);
-
   sha256_output = (uint8_t *)zalloc(PUBLIC_KEY_LENGTH_BYTES);
   sha256_input = (uint8_t *)zalloc(PUBLIC_KEY_LENGTH_BYTES);
   output_string = (char *)zalloc(BINDING_KEY_LENGTH_BYTES * 2 + 1);
@@ -380,6 +636,29 @@ void security_keys_generate_shared_key(uint8_t *remote_public_key)
   FATAL_SYSCALL_ON(sha256_input == NULL);
   FATAL_SYSCALL_ON(output_string == NULL);
   char * p = output_string;
+
+#if defined(CPCD_USE_PSA_CRYPTO)
+  {
+    uint8_t peer_key[PUBLIC_KEY_LENGTH_BYTES];
+    uint8_t shared_secret[PUBLIC_KEY_LENGTH_BYTES];
+    size_t shared_secret_len;
+    psa_status_t status;
+
+    security_reverse_copy(peer_key, remote_public_key, sizeof(peer_key));
+
+    status = psa_raw_key_agreement(PSA_ALG_ECDH, ecdh_key_id,
+                                   peer_key, sizeof(peer_key),
+                                   shared_secret, sizeof(shared_secret),
+                                   &shared_secret_len);
+    if (status != PSA_SUCCESS || shared_secret_len != sizeof(shared_secret)) {
+      FATAL("ECDH: Failed to generate shared binding key. status=%d", (int)status);
+    }
+
+    security_reverse_copy(sha256_input, shared_secret, sizeof(shared_secret));
+    mbedtls_platform_zeroize(shared_secret, sizeof(shared_secret));
+  }
+#else
+  mbedtls_ecp_point_init(&peer_public_key);
 
   ret = mbedtls_mpi_read_binary(&peer_public_key.MBEDTLS_PRIVATE(X), remote_public_key, PUBLIC_KEY_LENGTH_BYTES);
   if (ret != 0) {
@@ -391,16 +670,18 @@ void security_keys_generate_shared_key(uint8_t *remote_public_key)
     FATAL("ECDH: Failed to set Z. ret=%d", ret);
   }
 
-  ret = mbedtls_ecdh_compute_shared(&grp, &shared_secret, &peer_public_key, &our_private_key, mbedtls_ctr_drbg_random, security_keys_get_rng_context());
+  ret = mbedtls_ecdh_compute_shared(&grp, &shared_secret, &peer_public_key, &our_private_key, mbedtls_ctr_drbg_random, &rng_context);
   if ( ret != 0 ) {
     FATAL("ECHD: Failed to generate shared binding key. ret=%d", ret);
   }
 
   mbedtls_mpi_write_binary(&shared_secret, sha256_input, PUBLIC_KEY_LENGTH_BYTES);
   mbedtls_mpi_free(&shared_secret);
+#endif
 
   // Hash and extract first 16 bytes as binding key
-  ret = mbedtls_sha256(sha256_input, PUBLIC_KEY_LENGTH_BYTES, sha256_output, 0);
+  ret = security_sha256(sha256_input, PUBLIC_KEY_LENGTH_BYTES, sha256_output);
+  FATAL_ON(ret != 0);
 
   fd = security_create_key_file(config.binding_key_file);
   FATAL_ON(fd == NULL);
@@ -457,10 +738,7 @@ void security_compute_session_key_and_id(uint8_t * random1,
     memcpy(&random3[half_random_len], random2, half_random_len);
 
     /* Both devices will perform SHA256 on Rand-3. */
-    ret = mbedtls_sha256(random3,
-                         sizeof(random3),
-                         sha256_random3,
-                         0); //is not sha224
+    ret = security_sha256(random3, sizeof(random3), sha256_random3);
     FATAL_ON(ret != 0);
 
     // The resulting 32-byte number will be split into two 8-byte values as follows:
@@ -481,16 +759,32 @@ void security_compute_session_key_and_id(uint8_t * random1,
 
     // Both devices perform SHA256 on RAND-4
     // The resulting 256 bit number is then used as the session key
-    ret = mbedtls_sha256(random4,
-                         sizeof(random4),
-                         session_key,
-                         0); //is not sha224
+    ret = security_sha256(random4, sizeof(random4), session_key);
     FATAL_ON(ret != 0);
   }
 
   // The session key is then used to encrypt all remaining communication
+#if defined(CPCD_USE_PSA_CRYPTO)
+  {
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+
+    // Like mbedtls_gcm_setkey(), replace the key of a previous session
+    security_destroy_session_key();
+
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attributes, SESSION_KEY_LENGTH_BYTES * 8);
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attributes, SESSION_KEY_ALGORITHM);
+
+    ret = (psa_import_key(&attributes, session_key, sizeof(session_key), &session_key_id) == PSA_SUCCESS) ? 0 : -1;
+    psa_reset_key_attributes(&attributes);
+    FATAL_ON(ret != 0);
+  }
+#else
   ret = mbedtls_gcm_setkey(&gcm_context, MBEDTLS_CIPHER_ID_AES, session_key, SESSION_KEY_LENGTH_BYTES * 8);
   FATAL_ON(ret != 0);
+#endif
+  mbedtls_platform_zeroize(session_key, sizeof(session_key));
 
   security_set_state(SECURITY_STATE_INITIALIZED);
 }
@@ -510,8 +804,7 @@ static FILE* security_open_or_create_plaintext_binding_key_file(const char *file
        "to cpcd. Refer to documentation for a how-to.",
        filename);
 
-  ret = mbedtls_ctr_drbg_random(&rng_context, key, sizeof(key));
-  FATAL_ON(ret != 0);
+  security_keys_generate_random(key, sizeof(key));
 
   file = security_create_key_file(filename);
   FATAL_ON(file == NULL);
@@ -628,28 +921,20 @@ sl_status_t __security_encrypt(sl_cpc_endpoint_t *ep, sl_cpc_security_frame_t *s
                                uint8_t *tag, const size_t tag_len)
 {
   nonce_iv_t iv;
-  int status;
+  sl_status_t status;
 
   FATAL_ON(tag_len != TAG_LENGTH_BYTES);
 
   // set the endpoint in the nonce
   security_nonce_xfer_init(&security_ctx, &iv, security_ctx.session_id_primary, ep->id, sec_frame->frame_counter, true);
 
-  status = mbedtls_gcm_crypt_and_tag(&gcm_context,
-                                     MBEDTLS_GCM_ENCRYPT,
-                                     payload_len,
-                                     (uint8_t*)&iv,
-                                     sizeof(iv),
-                                     // additional data is the header, it's
-                                     // authenticated but not encrypted
-                                     header,
-                                     header_len,
-                                     payload, // The input buffer is the payload
-                                     output,
-                                     tag_len,
-                                     tag);
+  status = security_gcm_encrypt(&iv,
+                                header, header_len,
+                                payload, payload_len,
+                                output,
+                                tag, tag_len);
 
-  if (status == 0) {
+  if (status == SL_STATUS_OK) {
     // only upon successful encryption increase frame counter
     security_nonce_xfer_finalize(&security_ctx, NULL, sec_frame->inc_enc_counter);
 
@@ -665,12 +950,7 @@ sl_status_t __security_encrypt(sl_cpc_endpoint_t *ep, sl_cpc_security_frame_t *s
 
   security_nonce_xfer_finalize(&security_ctx, NULL, false);
 
-  // convert mbedtls error code to sl_status
-  if (status == MBEDTLS_ERR_GCM_BAD_INPUT) {
-    return SL_STATUS_INVALID_PARAMETER;
-  } else {
-    return SL_STATUS_FAIL;
-  }
+  return status;
 }
 
 sl_status_t __security_decrypt(sl_cpc_endpoint_t *ep,
@@ -680,24 +960,19 @@ sl_status_t __security_decrypt(sl_cpc_endpoint_t *ep,
                                const uint8_t *tag, const size_t tag_len)
 {
   nonce_iv_t iv;
-  int status;
+  sl_status_t status;
 
   FATAL_ON(tag_len != TAG_LENGTH_BYTES);
 
   security_nonce_xfer_init(&security_ctx, &iv, security_ctx.session_id_secondary, ep->id, ep->frame_counter_rx, false);
 
-  status = mbedtls_gcm_auth_decrypt(&gcm_context,
-                                    payload_len,
-                                    (uint8_t*)&iv,
-                                    sizeof(iv),
-                                    header,
-                                    header_len,
-                                    tag,
-                                    tag_len,
-                                    payload,
-                                    output);
+  status = security_gcm_decrypt(&iv,
+                                header, header_len,
+                                payload, payload_len,
+                                output,
+                                tag, tag_len);
 
-  if (status == 0) {
+  if (status == SL_STATUS_OK) {
     security_nonce_xfer_finalize(&security_ctx, &ep->frame_counter_rx, true);
 
     return SL_STATUS_OK;
@@ -705,14 +980,7 @@ sl_status_t __security_decrypt(sl_cpc_endpoint_t *ep,
 
   security_nonce_xfer_finalize(&security_ctx, &ep->frame_counter_rx, false);
 
-  // convert mbedtls error code to sl_status
-  if (status == MBEDTLS_ERR_GCM_BAD_INPUT) {
-    return SL_STATUS_INVALID_PARAMETER;
-  } else if (status == MBEDTLS_ERR_GCM_AUTH_FAILED) {
-    return SL_STATUS_SECURITY_DECRYPT_ERROR;
-  } else {
-    return SL_STATUS_FAIL;
-  }
+  return status;
 }
 
 #if defined(UNIT_TESTING)
@@ -723,28 +991,20 @@ sl_status_t __security_encrypt_secondary(sl_cpc_endpoint_t *ep,
                                          uint8_t *tag, const size_t tag_len)
 {
   nonce_iv_t iv;
-  int status;
+  sl_status_t status;
 
   FATAL_ON(tag_len != TAG_LENGTH_BYTES);
 
   // set the endpoint in the nonce
   security_nonce_xfer_init(&security_ctx, &iv, security_ctx.remote_session_id_secondary, ep->id, ep->frame_counter_tx, false);
 
-  status = mbedtls_gcm_crypt_and_tag(&gcm_context,
-                                     MBEDTLS_GCM_ENCRYPT,
-                                     payload_len,
-                                     (uint8_t*)&iv,
-                                     sizeof(iv),
-                                     // additional data is the header, it's
-                                     // authenticated but not encrypted
-                                     header,
-                                     header_len,
-                                     payload, // The input buffer is the payload
-                                     output,
-                                     tag_len,
-                                     tag);
+  status = security_gcm_encrypt(&iv,
+                                header, header_len,
+                                payload, payload_len,
+                                output,
+                                tag, tag_len);
 
-  if (status == 0) {
+  if (status == SL_STATUS_OK) {
     // only upon successful encryption increase frame counter
     security_nonce_xfer_finalize(&security_ctx, &ep->frame_counter_tx, true);
 
@@ -753,12 +1013,7 @@ sl_status_t __security_encrypt_secondary(sl_cpc_endpoint_t *ep,
 
   security_nonce_xfer_finalize(&security_ctx, &ep->frame_counter_tx, false);
 
-  // convert mbedtls error code to sl_status
-  if (status == MBEDTLS_ERR_GCM_BAD_INPUT) {
-    return SL_STATUS_INVALID_PARAMETER;
-  } else {
-    return SL_STATUS_FAIL;
-  }
+  return status;
 }
 
 sl_status_t __security_decrypt_secondary(sl_cpc_endpoint_t *ep,
@@ -768,24 +1023,19 @@ sl_status_t __security_decrypt_secondary(sl_cpc_endpoint_t *ep,
                                          const uint8_t *tag, const size_t tag_len)
 {
   nonce_iv_t iv;
-  int status;
+  sl_status_t status;
 
   FATAL_ON(tag_len != TAG_LENGTH_BYTES);
 
   security_nonce_xfer_init(&security_ctx, &iv, security_ctx.remote_session_id_primary, ep->id, ep->frame_counter_rx, true);
 
-  status = mbedtls_gcm_auth_decrypt(&gcm_context,
-                                    payload_len,
-                                    (uint8_t*)&(iv),
-                                    sizeof(iv),
-                                    header,
-                                    header_len,
-                                    tag,
-                                    tag_len,
-                                    payload,
-                                    output);
+  status = security_gcm_decrypt(&iv,
+                                header, header_len,
+                                payload, payload_len,
+                                output,
+                                tag, tag_len);
 
-  if (status == 0) {
+  if (status == SL_STATUS_OK) {
     security_nonce_xfer_finalize(&security_ctx, &ep->frame_counter_rx, true);
 
     return SL_STATUS_OK;
@@ -793,14 +1043,7 @@ sl_status_t __security_decrypt_secondary(sl_cpc_endpoint_t *ep,
 
   security_nonce_xfer_finalize(&security_ctx, &ep->frame_counter_rx, false);
 
-  // convert mbedtls error code to sl_status
-  if (status == MBEDTLS_ERR_GCM_BAD_INPUT) {
-    return SL_STATUS_INVALID_PARAMETER;
-  } else if (status == MBEDTLS_ERR_GCM_AUTH_FAILED) {
-    return SL_STATUS_SECURITY_DECRYPT_ERROR;
-  } else {
-    return SL_STATUS_FAIL;
-  }
+  return status;
 }
 #endif
 

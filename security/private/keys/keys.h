@@ -21,7 +21,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <mbedtls/ctr_drbg.h>
 #include <pthread.h>
 
 #include "cpcd/sl_status.h"
@@ -56,7 +55,7 @@ void security_load_binding_key_from_file(void);
 
 void security_keys_generate_shared_key(uint8_t *peer_public_key);
 
-mbedtls_ctr_drbg_context* security_keys_get_rng_context(void);
+void security_keys_generate_random(uint8_t *buf, size_t len);
 
 uint8_t* security_get_binding_key(void);
 
