@@ -72,7 +72,7 @@ endif()
 
 ###
 
-add_compile_options(-fno-omit-frame-pointer -fstack-protector-strong)
+add_compile_options(-fno-omit-frame-pointer)
 if(TARGET LTTng::UST)
   link_libraries(LTTng::UST)
 endif()
@@ -90,7 +90,7 @@ else()
   set(COVERAGE_ENABLED NO)
 endif()
 
-get_git_head_revision(GIT_REFSPEC GIT_SHA1 ALLOW_LOOKING_ABOVE_CMAKE_SOURCE_DIR)
+get_git_head_revision(GIT_REFSPEC GIT_SHA1)
 configure_file("./misc/config.h.in" "config.h" @ONLY)
 configure_file("./libcpc.pc.in" "libcpc.pc" @ONLY)
 configure_file("./templates/cpcd.service.in" "cpcd.service" @ONLY)
