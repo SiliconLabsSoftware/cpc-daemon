@@ -330,15 +330,15 @@ static void security_ctx_init(security_t *sec)
 {
   int ret;
 
+  ret = pthread_mutex_lock(&sec->lock);
+  FATAL_ON(ret != 0);
+
   mbedtls_platform_zeroize(&sec->session_id_primary, sizeof(sec->session_id_primary));
   mbedtls_platform_zeroize(&sec->session_id_secondary, sizeof(sec->session_id_secondary));
 #if defined(UNIT_TESTING)
   mbedtls_platform_zeroize(&sec->remote_session_id_primary, sizeof(sec->remote_session_id_primary));
   mbedtls_platform_zeroize(&sec->remote_session_id_secondary, sizeof(sec->remote_session_id_secondary));
 #endif
-
-  ret = pthread_mutex_lock(&sec->lock);
-  FATAL_ON(ret != 0);
 
   sec->count = SLI_CPC_SECURITY_NONCE_FRAME_COUNTER_RESET_VALUE;
 
@@ -539,6 +539,12 @@ void security_keys_init(void)
 
 void security_keys_reset(void)
 {
+  int ret;
+
+  // The core thread can still decrypt frames while the session is being reset
+  ret = pthread_mutex_lock(&security_ctx.lock);
+  FATAL_ON(ret != 0);
+
 #if defined(CPCD_USE_PSA_CRYPTO)
   // Destroy the session key, a new one is imported for the next session
   security_destroy_session_key();
@@ -548,6 +554,9 @@ void security_keys_reset(void)
   mbedtls_gcm_free(&gcm_context);
   mbedtls_gcm_init(&gcm_context);
 #endif
+
+  ret = pthread_mutex_unlock(&security_ctx.lock);
+  FATAL_ON(ret != 0);
 
   security_ctx_init(&security_ctx);
 }
@@ -741,6 +750,11 @@ void security_compute_session_key_and_id(uint8_t * random1,
     ret = security_sha256(random3, sizeof(random3), sha256_random3);
     FATAL_ON(ret != 0);
 
+    // The core thread can still decrypt frames while the session is being
+    // reset: hold the lock until both the session IDs and the key are replaced.
+    ret = pthread_mutex_lock(&security_ctx.lock);
+    FATAL_ON(ret != 0);
+
     // The resulting 32-byte number will be split into two 8-byte values as follows:
     //     Result = Session-ID-Host || Session-ID-NCP || Discarded data
     // As the session id in nonce is only 7 bytes, drop the last byte of each 8-byte value.
@@ -784,6 +798,10 @@ void security_compute_session_key_and_id(uint8_t * random1,
   ret = mbedtls_gcm_setkey(&gcm_context, MBEDTLS_CIPHER_ID_AES, session_key, SESSION_KEY_LENGTH_BYTES * 8);
   FATAL_ON(ret != 0);
 #endif
+
+  ret = pthread_mutex_unlock(&security_ctx.lock);
+  FATAL_ON(ret != 0);
+
   mbedtls_platform_zeroize(session_key, sizeof(session_key));
 
   security_set_state(SECURITY_STATE_INITIALIZED);
