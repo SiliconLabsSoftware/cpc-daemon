@@ -31,7 +31,8 @@ of CMake required to generate the project is `3.10`.
 - MbedTLS
 
   CPCd requires MbedTLS to encrypt the endpoints. The minimal MbedTLS version
-required is 2.7.0. `libmbedtls-dev` must be installed to compile from sources.
+required is 2.7.0. MbedTLS 4.x is supported as well, through the PSA Crypto API.
+`libmbedtls-dev` must be installed to compile from sources.
 With the APT package manager, use the command:
 `sudo apt-get install libmbedtls-dev`.
 

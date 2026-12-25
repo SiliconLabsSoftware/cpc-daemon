@@ -47,9 +47,15 @@ if(ENABLE_ENCRYPTION)
   if(MbedCrypto_FOUND)
     add_library(MbedTLS::mbedcrypto ALIAS PkgConfig::MbedCrypto)
   else()
-    find_package(MbedTLS 3 QUIET CONFIG
+    # Mbed TLS 4 provides the crypto library as MbedTLS::tfpsacrypto
+    find_package(MbedTLS 4 QUIET CONFIG
       # For Termux
       PATHS "$ENV{PREFIX}/lib/cmake")
+    if(NOT MbedTLS_FOUND)
+      find_package(MbedTLS 3 QUIET CONFIG
+        # For Termux
+        PATHS "$ENV{PREFIX}/lib/cmake")
+    endif()
     if(NOT MbedTLS_FOUND)
       find_package(MbedTLS 2.7 MODULE REQUIRED
         COMPONENTS crypto)
@@ -177,6 +183,8 @@ target_sources(cpcd PRIVATE ${CPCD_SOURCES} "${PROJECT_SOURCE_DIR}/misc/config.c
 target_link_libraries(cpcd PRIVATE Threads::Threads cpc)
 if(TARGET MbedTLS::mbedcrypto)
   target_link_libraries(cpcd PRIVATE MbedTLS::mbedcrypto)
+elseif(TARGET MbedTLS::tfpsacrypto)
+  target_link_libraries(cpcd PRIVATE MbedTLS::tfpsacrypto)
 endif()
 if(TARGET backtrace)
   target_link_libraries(cpcd PRIVATE backtrace)

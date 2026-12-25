@@ -264,17 +264,13 @@ void security_exchange_keys(sl_cpc_binding_request_t binding_method)
 
 void security_initialize_session(void)
 {
-  int ret;
   sl_status_t status;
   uint8_t random1[SESSION_INIT_RANDOM_LENGTH_BYTES];
   uint8_t *random2;
   sl_cpc_security_protocol_cmd_t protocol_response;
   session_init_response_t session_init_response;
 
-  ret = mbedtls_ctr_drbg_random(security_keys_get_rng_context(),
-                                random1,
-                                sizeof(random1));
-  FATAL_ON(ret != 0);
+  security_keys_generate_random(random1, sizeof(random1));
 
   // Send random1 and receive random 2
   status = security_send_session_init_request(random1, &protocol_response);
